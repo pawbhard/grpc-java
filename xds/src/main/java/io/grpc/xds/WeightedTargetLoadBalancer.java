@@ -212,13 +212,18 @@ final class WeightedTargetLoadBalancer extends LoadBalancer {
     @Override
     public void updateBalancingState(final ConnectivityState newState,
         final SubchannelPicker newPicker) {
-      currentState = newState;
-      currentPicker = newPicker;
+      // Enforce sticky TRANSIENT_FAILURE: ignore non-READY/non-TRANSIENT_FAILURE transitions while
+      // in TRANSIENT_FAILURE so the failing picker is preserved until READY (or a new
+      // TRANSIENT_FAILURE).
+      if (currentState != TRANSIENT_FAILURE || newState == READY || newState == TRANSIENT_FAILURE) {
+        currentState = newState;
+        currentPicker = newPicker;
 
-      // If we are already in the process of resolving addresses, the overall balancing state
-      // will be updated at the end of it, and we don't need to trigger that update here.
-      if (!resolvingAddresses && childBalancers.containsKey(name)) {
-        updateOverallBalancingState();
+        // If we are already in the process of resolving addresses, the overall balancing state
+        // will be updated at the end of it, and we don't need to trigger that update here.
+        if (!resolvingAddresses && childBalancers.containsKey(name)) {
+          updateOverallBalancingState();
+        }
       }
       // If a child reports IDLE, ask it to exit IDLE on the synchronization context so that
       // lazy/pick_first children reconnect instead of stalling behind the queueing picker.

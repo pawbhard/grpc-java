@@ -514,6 +514,77 @@ public class WeightedTargetLoadBalancerTest {
     verify(childBalancers.get(1)).requestConnection();
   }
 
+  @Test
+  public void stickyTransientFailurePreservesFailingPickerAcrossConnectingAndIdle() {
+    Map<String, WeightedPolicySelection> targets = ImmutableMap.of(
+        "target0", weightedLbConfig0,
+        "target1", weightedLbConfig1);
+    weightedTargetLb.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(ImmutableList.<EquivalentAddressGroup>of())
+            .setLoadBalancingPolicyConfig(new WeightedTargetConfig(targets))
+            .build());
+    verify(helper).updateBalancingState(eq(CONNECTING), pickerReturns(PickResult.withNoResult()));
+
+    SubchannelPicker failurePicker0 =
+        new FixedResultPicker(PickResult.withError(Status.UNAVAILABLE.withDescription("err0")));
+    SubchannelPicker failurePicker1 =
+        new FixedResultPicker(PickResult.withError(Status.UNAVAILABLE.withDescription("err1")));
+    SubchannelPicker queueingPicker =
+        new FixedResultPicker(PickResult.withNoResult());
+    ArgumentCaptor<SubchannelPicker> pickerCaptor = ArgumentCaptor.forClass(SubchannelPicker.class);
+
+    // Move both children into TRANSIENT_FAILURE.
+    childHelpers.get(0).updateBalancingState(TRANSIENT_FAILURE, failurePicker0);
+    childHelpers.get(1).updateBalancingState(TRANSIENT_FAILURE, failurePicker1);
+    verify(helper).updateBalancingState(eq(TRANSIENT_FAILURE), pickerCaptor.capture());
+    WeightedRandomPicker overallPicker = (WeightedRandomPicker) pickerCaptor.getValue();
+    assertThat(overallPicker.weightedChildPickers)
+        .containsExactly(
+            new WeightedChildPicker(weights[0], failurePicker0),
+            new WeightedChildPicker(weights[1], failurePicker1));
+    clearInvocations(helper);
+
+    // Single and repeated CONNECTING updates from a child in TF must be ignored and must not
+    // overwrite the failing picker with a queueing picker.
+    childHelpers.get(0).updateBalancingState(CONNECTING, queueingPicker);
+    childHelpers.get(0).updateBalancingState(CONNECTING, queueingPicker);
+    verify(helper, never()).updateBalancingState(any(), any());
+
+    // IDLE update from a child in TF must also keep sticky TF and failing picker, while still
+    // scheduling deferred requestConnection() so the child reconnects.
+    syncContext.execute(() -> {
+      childHelpers.get(0).updateBalancingState(IDLE, queueingPicker);
+      verify(childBalancers.get(0), never()).requestConnection();
+    });
+    verify(helper, never()).updateBalancingState(any(), any());
+    verify(childBalancers.get(0)).requestConnection();
+    verify(childBalancers.get(1), never()).requestConnection();
+
+    // A fresh TRANSIENT_FAILURE update on target1 triggers re-aggregation; verify target0 still
+    // retains failurePicker0 (not queueingPicker).
+    SubchannelPicker updatedFailurePicker1 =
+        new FixedResultPicker(PickResult.withError(Status.ABORTED.withDescription("err1-new")));
+    childHelpers.get(1).updateBalancingState(TRANSIENT_FAILURE, updatedFailurePicker1);
+    verify(helper).updateBalancingState(eq(TRANSIENT_FAILURE), pickerCaptor.capture());
+    overallPicker = (WeightedRandomPicker) pickerCaptor.getValue();
+    assertThat(overallPicker.weightedChildPickers)
+        .containsExactly(
+            new WeightedChildPicker(weights[0], failurePicker0),
+            new WeightedChildPicker(weights[1], updatedFailurePicker1));
+    assertThat(
+        overallPicker.pickSubchannel(mock(PickSubchannelArgs.class)).getStatus().isOk())
+        .isFalse();
+
+    // Reporting READY cleanly exits sticky TRANSIENT_FAILURE.
+    SubchannelPicker readyPicker0 = mock(SubchannelPicker.class);
+    childHelpers.get(0).updateBalancingState(READY, readyPicker0);
+    verify(helper).updateBalancingState(eq(READY), pickerCaptor.capture());
+    overallPicker = (WeightedRandomPicker) pickerCaptor.getValue();
+    assertThat(overallPicker.weightedChildPickers)
+        .containsExactly(new WeightedChildPicker(weights[0], readyPicker0));
+  }
+
   private Object newChildConfig(LoadBalancerProvider provider, Object config) {
     return GracefulSwitchLoadBalancer.createLoadBalancingPolicyConfig(provider, config);
   }
