@@ -1380,6 +1380,116 @@ public class OutlierDetectionLoadBalancerTest {
     assertThat(stdev).isEqualTo(147.32277488562318);
   }
 
+  @Test
+  public void pickerIgnoresMultiAddressAndUntrackedSubchannels() {
+    Subchannel multiAddrDelegate = mock(Subchannel.class);
+    List<EquivalentAddressGroup> multiAddrs = ImmutableList.of(servers.get(0), servers.get(1));
+    subchannels.put(multiAddrs, multiAddrDelegate);
+
+    final List<Subchannel> createdSubchannels = new ArrayList<>();
+    LoadBalancerProvider customLbProvider = new StandardLoadBalancerProvider("multi_addr_lb") {
+      @Override
+      public LoadBalancer newLoadBalancer(Helper helper) {
+        return new LoadBalancer() {
+          @Override
+          public Status acceptResolvedAddresses(ResolvedAddresses resolvedAddresses) {
+            Subchannel sc = helper.createSubchannel(
+                CreateSubchannelArgs.newBuilder().setAddresses(multiAddrs).build());
+            createdSubchannels.add(sc);
+            sc.start(mock(SubchannelStateListener.class));
+            helper.updateBalancingState(READY, new SubchannelPicker() {
+              @Override
+              public PickResult pickSubchannel(PickSubchannelArgs args) {
+                return PickResult.withSubchannel(sc);
+              }
+            });
+            helper.updateBalancingState(READY, new SubchannelPicker() {
+              @Override
+              public PickResult pickSubchannel(PickSubchannelArgs args) {
+                return PickResult.withSubchannel(sc, mockStreamTracerFactory);
+              }
+            });
+            return Status.OK;
+          }
+
+          @Override
+          public void handleNameResolutionError(Status error) {}
+
+          @Override
+          public void shutdown() {}
+        };
+      }
+    };
+
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setFailurePercentageEjection(new FailurePercentageEjection.Builder().build())
+        .setChildConfig(newChildConfig(customLbProvider, null))
+        .build();
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(config, servers));
+
+    verify(mockHelper, times(3)).updateBalancingState(stateCaptor.capture(),
+        pickerCaptor.capture());
+    assertThat(createdSubchannels).hasSize(1);
+    assertThat(createdSubchannels.get(0)).isInstanceOf(OutlierDetectionSubchannel.class);
+
+    // Picker without delegate tracer factory: subchannel is unwrapped and no counting tracer is
+    // attached.
+    SubchannelPicker pickerWithoutDelegate = pickerCaptor.getAllValues().get(1);
+    PickResult resultWithoutDelegate =
+        pickerWithoutDelegate.pickSubchannel(mock(PickSubchannelArgs.class));
+    assertThat(resultWithoutDelegate.getSubchannel()).isSameInstanceAs(multiAddrDelegate);
+    assertThat(resultWithoutDelegate.getStreamTracerFactory()).isNull();
+
+    // Picker with delegate tracer factory: subchannel is unwrapped, delegate factory is preserved,
+    // and streamClosed() succeeds without NPE.
+    SubchannelPicker pickerWithDelegate = pickerCaptor.getAllValues().get(2);
+    PickResult resultWithDelegate =
+        pickerWithDelegate.pickSubchannel(mock(PickSubchannelArgs.class));
+    assertThat(resultWithDelegate.getSubchannel()).isSameInstanceAs(multiAddrDelegate);
+    assertThat(resultWithDelegate.getStreamTracerFactory())
+        .isSameInstanceAs(mockStreamTracerFactory);
+    ClientStreamTracer tracer = resultWithDelegate.getStreamTracerFactory()
+        .newClientStreamTracer(null, null);
+    tracer.streamClosed(Status.UNAVAILABLE);
+    verify(mockStreamTracer).streamClosed(Status.UNAVAILABLE);
+  }
+
+  @Test
+  public void pickerIgnoresSubchannelUpdatedFromSingleToMultipleAddresses() {
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setMaxEjectionPercent(50)
+        .setFailurePercentageEjection(
+            new FailurePercentageEjection.Builder()
+                .setMinimumHosts(3)
+                .setRequestVolume(10)
+                .build())
+        .setChildConfig(newChildConfig(fakeLbProvider, null))
+        .build();
+
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(config, servers));
+    verify(mockHelper, times(6)).updateBalancingState(stateCaptor.capture(),
+        pickerCaptor.capture());
+
+    // Transition subchannel 0 from single address to multiple addresses, clearing its tracker.
+    OutlierDetectionSubchannel sc0 =
+        (OutlierDetectionSubchannel) fakeChildLb.subchannelList.get(0);
+    ImmutableList<EquivalentAddressGroup> multiUpdate =
+        ImmutableList.of(servers.get(1), servers.get(2));
+    sc0.updateAddresses(multiUpdate);
+    when(subchannel1.getAllAddresses()).thenReturn(multiUpdate);
+
+    // Picking the now-untracked subchannel must unwrap it and preserve the delegate tracer
+    // without throwing NPE on streamClosed().
+    SubchannelPicker picker = pickerCaptor.getAllValues()
+        .get(pickerCaptor.getAllValues().size() - 1);
+    fakeChildLb.lastPickIndex = 0;
+    PickResult pickResult = picker.pickSubchannel(mock(PickSubchannelArgs.class));
+    assertThat(pickResult.getSubchannel()).isSameInstanceAs(subchannel1);
+    assertThat(pickResult.getStreamTracerFactory()).isSameInstanceAs(mockStreamTracerFactory);
+    pickResult.getStreamTracerFactory().newClientStreamTracer(null, null).streamClosed(Status.OK);
+    verify(mockStreamTracer).streamClosed(Status.OK);
+  }
+
   private static class FakeSocketAddress extends SocketAddress {
 
     final String name;

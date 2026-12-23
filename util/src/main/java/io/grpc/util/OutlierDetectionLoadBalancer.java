@@ -444,12 +444,15 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
       if (subchannel != null) {
         EndpointTracker tracker = subchannel.getAttributes().get(ENDPOINT_TRACKER_KEY);
         if (subchannel instanceof OutlierDetectionSubchannel) {
-          subchannel = ((OutlierDetectionSubchannel) subchannel).delegate();
+          pickResult = pickResult.copyWithSubchannel(
+              ((OutlierDetectionSubchannel) subchannel).delegate());
         }
-        return pickResult.copyWithSubchannel(subchannel)
-            .copyWithStreamTracerFactory(new ResultCountingClientStreamTracerFactory(
-                tracker,
-                pickResult.getStreamTracerFactory()));
+        if (tracker != null) {
+          pickResult = pickResult.copyWithStreamTracerFactory(
+              new ResultCountingClientStreamTracerFactory(
+                  tracker,
+                  pickResult.getStreamTracerFactory()));
+        }
       }
 
       return pickResult;
@@ -468,7 +471,7 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
 
       ResultCountingClientStreamTracerFactory(EndpointTracker tracker,
           @Nullable ClientStreamTracer.Factory delegateFactory) {
-        this.tracker = tracker;
+        this.tracker = checkNotNull(tracker, "tracker");
         this.delegateFactory = delegateFactory;
       }
 
