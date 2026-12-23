@@ -1380,6 +1380,203 @@ public class OutlierDetectionLoadBalancerTest {
     assertThat(stdev).isEqualTo(147.32277488562318);
   }
 
+  @Test
+  public void successRateAndFailurePercentage_doesNotDoubleEjectInSameSweep() {
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setIntervalNanos(TimeUnit.SECONDS.toNanos(10))
+        .setBaseEjectionTimeNanos(TimeUnit.SECONDS.toNanos(30))
+        .setMaxEjectionPercent(100)
+        .setSuccessRateEjection(
+            new SuccessRateEjection.Builder()
+                .setMinimumHosts(3)
+                .setRequestVolume(10)
+                .setStdevFactor(1)
+                .build())
+        .setFailurePercentageEjection(
+            new FailurePercentageEjection.Builder()
+                .setThreshold(50)
+                .setMinimumHosts(3)
+                .setRequestVolume(10)
+                .build())
+        .setChildConfig(newChildConfig(roundRobinLbProvider, null))
+        .build();
+
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(config, servers));
+    generateLoad(ImmutableMap.of(subchannel1, Status.DEADLINE_EXCEEDED), 7);
+
+    // Sweep 1 at t=10s: both SR and FP run on the same inactive bucket, but subchannel1 must be
+    // ejected only once (multiplier = 1, ejection duration = 1 * 30s).
+    forwardTime(config);
+    assertEjectedSubchannels(ImmutableSet.of(ImmutableSet.copyOf(servers.get(0).getAddresses())));
+
+    // Advance 31s (t=41s > 10s + 30s, but < 10s + 60s): subchannel1 must uneject because its
+    // multiplier stayed at 1 rather than jumping to 2.
+    fakeClock.forwardTime(31, TimeUnit.SECONDS);
+    assertEjectedSubchannels(ImmutableSet.of());
+  }
+
+  @Test
+  public void lateInFlightRpcsDoNotReEjectAlreadyEjectedEndpoint_successRate() {
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setIntervalNanos(TimeUnit.SECONDS.toNanos(10))
+        .setBaseEjectionTimeNanos(TimeUnit.SECONDS.toNanos(30))
+        .setMaxEjectionPercent(100)
+        .setSuccessRateEjection(
+            new SuccessRateEjection.Builder()
+                .setMinimumHosts(3)
+                .setRequestVolume(10)
+                .setStdevFactor(1)
+                .build())
+        .setChildConfig(newChildConfig(roundRobinLbProvider, null))
+        .build();
+
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(config, servers));
+    generateLoad(ImmutableMap.of(subchannel1, Status.DEADLINE_EXCEEDED), 7);
+
+    // Hold 15 in-flight tracers on subchannel1 picked before ejection.
+    SubchannelPicker picker = pickerCaptor.getAllValues()
+        .get(pickerCaptor.getAllValues().size() - 1);
+    List<ClientStreamTracer> lateTracers = new ArrayList<>();
+    for (int i = 0; i < 100 && lateTracers.size() < 15; i++) {
+      PickResult pickResult = picker.pickSubchannel(mock(PickSubchannelArgs.class));
+      ClientStreamTracer tracer = pickResult.getStreamTracerFactory()
+          .newClientStreamTracer(null, null);
+      if (pickResult.getSubchannel().getInternalSubchannel() == subchannel1) {
+        lateTracers.add(tracer);
+      } else {
+        tracer.streamClosed(Status.OK);
+      }
+    }
+    assertThat(lateTracers).hasSize(15);
+
+    // Sweep 1 at t=10s: subchannel1 is ejected with multiplier = 1.
+    forwardTime(config);
+    assertEjectedSubchannels(ImmutableSet.of(ImmutableSet.copyOf(servers.get(0).getAddresses())));
+
+    // Late in-flight RPCs on already-ejected subchannel1 fail during interval 2, while other
+    // subchannels serve healthy traffic.
+    for (ClientStreamTracer tracer : lateTracers) {
+      tracer.streamClosed(Status.DEADLINE_EXCEEDED);
+    }
+    for (int i = 0; i < 80; i++) {
+      PickResult pickResult = picker.pickSubchannel(mock(PickSubchannelArgs.class));
+      ClientStreamTracer tracer = pickResult.getStreamTracerFactory()
+          .newClientStreamTracer(null, null);
+      if (pickResult.getSubchannel().getInternalSubchannel() != subchannel1) {
+        tracer.streamClosed(Status.OK);
+      }
+    }
+
+    // Sweep 2 at t=20s: must NOT re-eject subchannel1 (would reset ejectionTimeNanos and bump
+    // multiplier to 2).
+    fakeClock.forwardTime(10, TimeUnit.SECONDS);
+    assertEjectedSubchannels(ImmutableSet.of(ImmutableSet.copyOf(servers.get(0).getAddresses())));
+
+    // Advance 21s (t=41s > 10s + 30s): subchannel1 must uneject on schedule.
+    fakeClock.forwardTime(21, TimeUnit.SECONDS);
+    assertEjectedSubchannels(ImmutableSet.of());
+  }
+
+  @Test
+  public void lateInFlightRpcsDoNotReEjectAlreadyEjectedEndpoint_failurePercentage() {
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setIntervalNanos(TimeUnit.SECONDS.toNanos(10))
+        .setBaseEjectionTimeNanos(TimeUnit.SECONDS.toNanos(30))
+        .setMaxEjectionPercent(100)
+        .setFailurePercentageEjection(
+            new FailurePercentageEjection.Builder()
+                .setThreshold(50)
+                .setMinimumHosts(3)
+                .setRequestVolume(10)
+                .build())
+        .setChildConfig(newChildConfig(roundRobinLbProvider, null))
+        .build();
+
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(config, servers));
+    generateLoad(ImmutableMap.of(subchannel1, Status.DEADLINE_EXCEEDED), 7);
+
+    // Hold 15 in-flight tracers on subchannel1 picked before ejection.
+    SubchannelPicker picker = pickerCaptor.getAllValues()
+        .get(pickerCaptor.getAllValues().size() - 1);
+    List<ClientStreamTracer> lateTracers = new ArrayList<>();
+    for (int i = 0; i < 100 && lateTracers.size() < 15; i++) {
+      PickResult pickResult = picker.pickSubchannel(mock(PickSubchannelArgs.class));
+      ClientStreamTracer tracer = pickResult.getStreamTracerFactory()
+          .newClientStreamTracer(null, null);
+      if (pickResult.getSubchannel().getInternalSubchannel() == subchannel1) {
+        lateTracers.add(tracer);
+      } else {
+        tracer.streamClosed(Status.OK);
+      }
+    }
+    assertThat(lateTracers).hasSize(15);
+
+    // Sweep 1 at t=10s: subchannel1 is ejected with multiplier = 1.
+    forwardTime(config);
+    assertEjectedSubchannels(ImmutableSet.of(ImmutableSet.copyOf(servers.get(0).getAddresses())));
+
+    // Late in-flight RPCs on already-ejected subchannel1 fail during interval 2.
+    for (ClientStreamTracer tracer : lateTracers) {
+      tracer.streamClosed(Status.DEADLINE_EXCEEDED);
+    }
+    for (int i = 0; i < 80; i++) {
+      PickResult pickResult = picker.pickSubchannel(mock(PickSubchannelArgs.class));
+      ClientStreamTracer tracer = pickResult.getStreamTracerFactory()
+          .newClientStreamTracer(null, null);
+      if (pickResult.getSubchannel().getInternalSubchannel() != subchannel1) {
+        tracer.streamClosed(Status.OK);
+      }
+    }
+
+    // Sweep 2 at t=20s: must NOT re-eject subchannel1.
+    fakeClock.forwardTime(10, TimeUnit.SECONDS);
+    assertEjectedSubchannels(ImmutableSet.of(ImmutableSet.copyOf(servers.get(0).getAddresses())));
+
+    // Advance 21s (t=41s > 10s + 30s): subchannel1 must uneject on schedule.
+    fakeClock.forwardTime(21, TimeUnit.SECONDS);
+    assertEjectedSubchannels(ImmutableSet.of());
+  }
+
+  @Test
+  public void successRateExcludesAlreadyEjectedEndpointFromCandidates() {
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setMaxEjectionPercent(100)
+        .setSuccessRateEjection(
+            new SuccessRateEjection.Builder()
+                .setMinimumHosts(4)
+                .setRequestVolume(1)
+                .setStdevFactor(1)
+                .build())
+        .setChildConfig(newChildConfig(roundRobinLbProvider, null))
+        .build();
+
+    EndpointTrackerMap trackers = new EndpointTrackerMap();
+    // Endpoint 0 is already ejected and receives a late-finishing failure.
+    EndpointTracker ejectedTracker = new EndpointTracker(config);
+    ejectedTracker.ejectSubchannels(0);
+    ejectedTracker.incrementCallCount(false);
+    trackers.put(ImmutableSet.of(new FakeSocketAddress("endpoint0")), ejectedTracker);
+
+    // Only 3 non-ejected endpoints (< minimumHosts=4): one failing, two healthy.
+    EndpointTracker failingTracker = new EndpointTracker(config);
+    failingTracker.incrementCallCount(false);
+    trackers.put(ImmutableSet.of(new FakeSocketAddress("endpoint1")), failingTracker);
+    for (int i = 2; i < 4; i++) {
+      EndpointTracker healthyTracker = new EndpointTracker(config);
+      healthyTracker.incrementCallCount(true);
+      trackers.put(ImmutableSet.of(new FakeSocketAddress("endpoint" + i)), healthyTracker);
+    }
+    trackers.swapCounters();
+
+    new SuccessRateOutlierEjectionAlgorithm(config, mock(ChannelLogger.class))
+        .ejectOutliers(trackers, 1);
+
+    // Already-ejected endpoint0 must be excluded from SR candidates, leaving only 3 < minimumHosts
+    // (4), so endpoint1 is not ejected.
+    assertThat(ejectedTracker.subchannelsEjected()).isTrue();
+    assertThat(failingTracker.subchannelsEjected()).isFalse();
+  }
+
   private static class FakeSocketAddress extends SocketAddress {
 
     final String name;

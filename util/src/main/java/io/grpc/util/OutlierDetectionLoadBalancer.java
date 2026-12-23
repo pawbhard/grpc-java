@@ -611,6 +611,7 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
     }
 
     void ejectSubchannels(long ejectionTimeNanos) {
+      checkState(this.ejectionTimeNanos == null, "already ejected");
       this.ejectionTimeNanos = ejectionTimeNanos;
       ejectionTimeMultiplier++;
       for (OutlierDetectionSubchannel subchannel : subchannels) {
@@ -798,9 +799,15 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
     @Override
     public void ejectOutliers(EndpointTrackerMap trackerMap, long ejectionTimeNanos) {
 
-      // Only consider addresses that have the minimum request volume specified in the config.
-      List<EndpointTracker> trackersWithVolume = trackersWithVolume(trackerMap,
-          config.successRateEjection.requestVolume);
+      // Only consider non-ejected addresses that have the minimum request volume specified in the
+      // config.
+      List<EndpointTracker> trackersWithVolume = new ArrayList<>();
+      for (EndpointTracker tracker : trackersWithVolume(trackerMap,
+          config.successRateEjection.requestVolume)) {
+        if (!tracker.subchannelsEjected()) {
+          trackersWithVolume.add(tracker);
+        }
+      }
       // If we don't have enough endpoints with significant volume then there's nothing to do.
       if (trackersWithVolume.size() < config.successRateEjection.minimumHosts
           || trackersWithVolume.size() == 0) {
@@ -890,6 +897,10 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
 
       // If this endpoint does not have enough volume to be considered, skip to the next one.
       for (EndpointTracker tracker : trackersWithVolume) {
+        if (tracker.subchannelsEjected()) {
+          continue;
+        }
+
         // Stop if one more ejection would exceed the configured maximum.
         if (!trackerMap.canEjectEndpoint(config.maxEjectionPercent)) {
           return;
