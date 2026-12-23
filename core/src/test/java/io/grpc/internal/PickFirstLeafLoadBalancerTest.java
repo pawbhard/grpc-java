@@ -38,6 +38,7 @@ import static org.mockito.AdditionalAnswers.delegatesTo;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -704,6 +705,34 @@ public class PickFirstLeafLoadBalancerTest {
 
     healthListener2.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
     verifyNoMoreInteractions(mockHelper);
+  }
+
+  @Test
+  public void healthListenerNotifiedDuringCreateSubchannel_doesNotThrowAndAppliesState() {
+    when(mockSubchannel1.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(HAS_HEALTH_PRODUCER_LISTENER_KEY, true).build());
+    Status earlyHealthError = Status.UNAVAILABLE.withDescription("ejected during create");
+    doAnswer(invocation -> {
+      CreateSubchannelArgs args = invocation.getArgument(0);
+      SubchannelStateListener hcListener = args.getOption(HEALTH_CONSUMER_LISTENER_ARG_KEY);
+      // Deliver a health state synchronously before createSubchannel() returns.
+      hcListener.onSubchannelState(ConnectivityStateInfo.forTransientFailure(earlyHealthError));
+      return mockSubchannel1;
+    }).when(mockHelper).createSubchannel(any(CreateSubchannelArgs.class));
+
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0)))
+            .setAttributes(Attributes.newBuilder().set(IS_PETIOLE_POLICY, true).build())
+            .build());
+
+    verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener = stateListenerCaptor.getValue();
+    stateListener.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+
+    verify(mockHelper).updateBalancingState(eq(TRANSIENT_FAILURE), pickerCaptor.capture());
+    assertThat(pickerCaptor.getValue().pickSubchannel(mockArgs).getStatus())
+        .isEqualTo(earlyHealthError);
   }
 
   // reproduces #12796

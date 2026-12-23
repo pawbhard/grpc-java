@@ -554,6 +554,10 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     }
     SubchannelData subchannelData = new SubchannelData(subchannel, IDLE);
     hcListener.subchannelData = subchannelData;
+    if (hcListener.earlyHealthStateInfo != null) {
+      subchannelData.healthStateInfo = hcListener.earlyHealthStateInfo;
+      hcListener.earlyHealthStateInfo = null;
+    }
     subchannels.put(addr, subchannelData);
     Attributes scAttrs = subchannel.getAttributes();
     if (notAPetiolePolicy || scAttrs.get(LoadBalancer.HAS_HEALTH_PRODUCER_LISTENER_KEY) == null) {
@@ -577,9 +581,17 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
 
   private final class HealthListener implements SubchannelStateListener {
     private SubchannelData subchannelData;
+    @Nullable
+    private ConnectivityStateInfo earlyHealthStateInfo;
 
     @Override
     public void onSubchannelState(ConnectivityStateInfo newState) {
+      if (subchannelData == null) {
+        if (!notAPetiolePolicy) {
+          earlyHealthStateInfo = newState;
+        }
+        return;
+      }
       if (notAPetiolePolicy) {
         log.log(Level.WARNING,
             "Ignoring health status {0} for subchannel {1} as this is not under a petiole policy",

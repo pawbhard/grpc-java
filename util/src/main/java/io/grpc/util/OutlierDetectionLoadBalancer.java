@@ -243,11 +243,6 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
           && addressMap.containsKey(addressGroups.get(0).getAddresses().get(0))) {
         EndpointTracker tracker = addressMap.get(addressGroups.get(0).getAddresses().get(0));
         tracker.addSubchannel(subchannel);
-
-        // If this address has already been ejected, we need to immediately eject this Subchannel.
-        if (tracker.ejectionTimeNanos != null) {
-          subchannel.eject();
-        }
       }
 
       return subchannel;
@@ -264,6 +259,7 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
     private final Subchannel delegate;
     private EndpointTracker endpointTracker;
     private boolean ejected;
+    private boolean started;
     private ConnectivityStateInfo lastSubchannelState;
 
     // In the new pick first: created at construction, delegates to health consumer listener;
@@ -293,6 +289,10 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
       } else {
         subchannelStateListener = listener;
         super.start(new OutlierDetectionSubchannelStateListener(listener));
+      }
+      started = true;
+      if (ejected && subchannelStateListener != null) {
+        notifyEjected();
       }
     }
 
@@ -371,7 +371,16 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
     }
 
     void eject() {
+      if (ejected) {
+        return;
+      }
       ejected = true;
+      if (started && subchannelStateListener != null) {
+        notifyEjected();
+      }
+    }
+
+    private void notifyEjected() {
       subchannelStateListener.onSubchannelState(ConnectivityStateInfo.forTransientFailure(
           Status.UNAVAILABLE.withDescription(
               "The subchannel has been ejected by outlier detection")));
@@ -379,8 +388,11 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
     }
 
     void uneject() {
+      if (!ejected) {
+        return;
+      }
       ejected = false;
-      if (lastSubchannelState != null) {
+      if (started && lastSubchannelState != null && subchannelStateListener != null) {
         subchannelStateListener.onSubchannelState(lastSubchannelState);
         logger.log(ChannelLogLevel.INFO, "Subchannel unejected: {0}", this);
       }

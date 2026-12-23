@@ -1380,6 +1380,108 @@ public class OutlierDetectionLoadBalancerTest {
     assertThat(stdev).isEqualTo(147.32277488562318);
   }
 
+  @Test
+  public void createSubchannelForAlreadyEjectedEndpoint_defersNotificationUntilStart() {
+    final List<Helper> capturedHelpers = new ArrayList<>();
+    LoadBalancerProvider capturingLbProvider = new StandardLoadBalancerProvider("capturing_lb") {
+      @Override
+      public LoadBalancer newLoadBalancer(Helper helper) {
+        capturedHelpers.add(helper);
+        return new RoundRobinLoadBalancer(helper);
+      }
+    };
+
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setMaxEjectionPercent(50)
+        .setFailurePercentageEjection(
+            new FailurePercentageEjection.Builder()
+                .setMinimumHosts(3)
+                .setRequestVolume(10)
+                .build())
+        .setChildConfig(newChildConfig(capturingLbProvider, null))
+        .build();
+
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(config, servers));
+    generateLoad(ImmutableMap.of(subchannel1, Status.DEADLINE_EXCEEDED), 7);
+    forwardTime(config);
+    assertEjectedSubchannels(ImmutableSet.of(ImmutableSet.copyOf(servers.get(0).getAddresses())));
+
+    // Create a new subchannel for the already-ejected endpoint0.
+    // Must not synchronously invoke the listener during createSubchannel() (before start() or
+    // before caller binds post-createSubchannel state) and must deliver TRANSIENT_FAILURE once
+    // when start() is called.
+    Helper childHelper = capturedHelpers.get(0);
+    SubchannelStateListener listener = mock(SubchannelStateListener.class);
+    CreateSubchannelArgs.Builder createArgs =
+        CreateSubchannelArgs.newBuilder().setAddresses(servers.get(0));
+    if (hasHealthConsumer) {
+      createArgs.addOption(LoadBalancer.HEALTH_CONSUMER_LISTENER_ARG_KEY, listener);
+    }
+
+    Subchannel newSubchannel = childHelper.createSubchannel(createArgs.build());
+    assertThat(((OutlierDetectionSubchannel) newSubchannel).isEjected()).isTrue();
+    verifyNoInteractions(listener);
+
+    newSubchannel.start(hasHealthConsumer ? mock(SubchannelStateListener.class) : listener);
+
+    ArgumentCaptor<ConnectivityStateInfo> infoCaptor =
+        ArgumentCaptor.forClass(ConnectivityStateInfo.class);
+    verify(listener, times(1)).onSubchannelState(infoCaptor.capture());
+    assertThat(infoCaptor.getValue().getState()).isEqualTo(TRANSIENT_FAILURE);
+  }
+
+  @Test
+  public void dualStackEndpointFailover_createSubchannelForAlreadyEjectedEndpointDoesNotThrow() {
+    SocketAddress addr0 = servers.get(0).getAddresses().get(0);
+    SocketAddress addr1 = servers.get(1).getAddresses().get(0);
+    EquivalentAddressGroup dualStackEag = new EquivalentAddressGroup(Arrays.asList(addr0, addr1));
+    List<EquivalentAddressGroup> endpoints = ImmutableList.of(
+        dualStackEag, servers.get(2), servers.get(3), servers.get(4));
+
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setMaxEjectionPercent(50)
+        .setFailurePercentageEjection(
+            new FailurePercentageEjection.Builder()
+                .setMinimumHosts(3)
+                .setRequestVolume(10)
+                .build())
+        .setChildConfig(newChildConfig(roundRobinLbProvider, null))
+        .build();
+
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(config, endpoints));
+
+    // Only addr0 of the dual-stack endpoint has a subchannel created initially; bring all 4
+    // endpoints READY and fail calls on addr0 so the dual-stack endpoint gets ejected.
+    deliverSubchannelState(subchannel1, ConnectivityStateInfo.forNonError(READY));
+    deliverSubchannelState(subchannel3, ConnectivityStateInfo.forNonError(READY));
+    deliverSubchannelState(subchannel4, ConnectivityStateInfo.forNonError(READY));
+    deliverSubchannelState(subchannel5, ConnectivityStateInfo.forNonError(READY));
+
+    verify(mockHelper, times(6)).updateBalancingState(stateCaptor.capture(),
+        pickerCaptor.capture());
+    SubchannelPicker picker = pickerCaptor.getAllValues()
+        .get(pickerCaptor.getAllValues().size() - 1);
+    for (int i = 0; i < 80; i++) {
+      PickResult pickResult = picker.pickSubchannel(mock(PickSubchannelArgs.class));
+      ClientStreamTracer tracer = pickResult.getStreamTracerFactory()
+          .newClientStreamTracer(null, null);
+      Subchannel sc = (Subchannel) pickResult.getSubchannel().getInternalSubchannel();
+      tracer.streamClosed(sc == subchannel1 ? Status.DEADLINE_EXCEEDED : Status.OK);
+    }
+
+    forwardTime(config);
+    assertEjectedSubchannels(ImmutableSet.of(ImmutableSet.of(addr0, addr1)));
+
+    // Now fail addr0's transport so PickFirstLeafLoadBalancer creates a new subchannel for addr1
+    // (the second address of the ALREADY-EJECTED dual-stack endpoint). Previously this threw NPE
+    // inside PickFirstLeafLoadBalancer.HealthListener.onSubchannelState().
+    deliverSubchannelState(subchannel1,
+        ConnectivityStateInfo.forTransientFailure(Status.UNAVAILABLE));
+    verify(subchannel2).requestConnection();
+    assertThat(loadBalancer.endpointTrackerMap.get(ImmutableSet.of(addr0, addr1))
+        .getSubchannels()).hasSize(2);
+  }
+
   private static class FakeSocketAddress extends SocketAddress {
 
     final String name;
