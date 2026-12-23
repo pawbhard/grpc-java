@@ -170,12 +170,18 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
               PickResult.withNoResult("connecting", "pick_first: address list updated")));
     }
 
-    if (rawConnectivityState == READY) {
+    if (rawConnectivityState == READY && concludedState == READY) {
       // connect from beginning when prompted
       rawConnectivityState = IDLE;
       updateBalancingState(IDLE, new RequestConnectionPicker(this));
 
-    } else if (rawConnectivityState == CONNECTING || rawConnectivityState == TRANSIENT_FAILURE) {
+    } else if (rawConnectivityState == READY
+        || rawConnectivityState == CONNECTING
+        || rawConnectivityState == TRANSIENT_FAILURE) {
+      if (rawConnectivityState == READY) {
+        rawConnectivityState =
+            concludedState == TRANSIENT_FAILURE ? TRANSIENT_FAILURE : CONNECTING;
+      }
       // start connection attempt at first address
       cancelScheduleTask();
       requestConnection();
@@ -313,6 +319,9 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     // However, every time there is an address update, we will perform a pass through for the new
     // addresses in the updated list.
     subchannelData.updateState(newState);
+    if (rawConnectivityState == READY && concludedState == TRANSIENT_FAILURE && newState != READY) {
+      rawConnectivityState = TRANSIENT_FAILURE;
+    }
     if (rawConnectivityState == TRANSIENT_FAILURE || concludedState == TRANSIENT_FAILURE)  {
       if (newState == CONNECTING) {
         // each subchannel is responsible for its own backoff

@@ -706,9 +706,10 @@ public class PickFirstLeafLoadBalancerTest {
     verifyNoMoreInteractions(mockHelper);
   }
 
-  // reproduces #12796
+  // Verifies petiole health-TF + transport IDLE + address update preserves sticky TRANSIENT_FAILURE
+  // without regressing to IDLE or throwing NPE on subsequent updates (see #12796 and b/590761338).
   @Test
-  public void healthCheckWithTF_AllowsStateInconsistency() {
+  public void healthCheckWithTF_preservesStickyTfAcrossIdleAndAddressUpdate() {
     when(mockSubchannel1.getAttributes()).thenReturn(
         Attributes.newBuilder().set(HAS_HEALTH_PRODUCER_LISTENER_KEY, true).build());
 
@@ -740,31 +741,24 @@ public class PickFirstLeafLoadBalancerTest {
     stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
     healthListener1.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
 
-    // Let the fun begin: subchannel 1's health turns into TRANSIENT_FAILURE
+    // Subchannel 1's health turns into TRANSIENT_FAILURE
     healthListener1.onSubchannelState(
         ConnectivityStateInfo.forTransientFailure(
             Status.UNAVAILABLE.withDescription("health failure")));
-    // HealthListener.onSubchannelState gets called. It updates the LBs balancing
-    // state/concludedState.
     assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
     assertEquals(READY, loadBalancer.getRawConnectivityState());
 
-    // Subchannel 1's transport goes idle
+    // Subchannel 1's transport goes idle: stale raw READY is cleared while sticky TF is preserved.
     stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(IDLE));
-
-    // LB's raw connectivity stays ready as the TRANSIENT_FAILURE health state
     assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
-    assertEquals(READY, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getRawConnectivityState());
     assertEquals(0, loadBalancer.getIndexLocation());
 
     // LB tries to reconnect subchannel 1.
     verify(mockSubchannel1, times(2)).requestConnection();
-
     stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
-
-    // LB is waiting for subchannel 1 to report status.
     assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
-    assertEquals(READY, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getRawConnectivityState());
     assertEquals(0, loadBalancer.getIndexLocation());
 
     // Subchannel 1's new connection attempt fails and reports TRANSIENT_FAILURE.
@@ -772,17 +766,14 @@ public class PickFirstLeafLoadBalancerTest {
 
     // LB increments the index and tries to connect to server 3.
     assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
-    assertEquals(READY, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getRawConnectivityState());
     assertEquals(1, loadBalancer.getIndexLocation());
     verify(mockSubchannel3).start(stateListenerCaptor.capture());
     SubchannelStateListener stateListener3 = stateListenerCaptor.getValue();
     verify(mockSubchannel3).requestConnection();
     stateListener3.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
-
-    // Subchannel 3 connection did not change the state as we are
-    // still in TRANSIENT_FAILURE health state.
     assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
-    assertEquals(READY, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getRawConnectivityState());
     assertEquals(1, loadBalancer.getIndexLocation());
 
     List<EquivalentAddressGroup> newServers =
@@ -794,7 +785,8 @@ public class PickFirstLeafLoadBalancerTest {
         );
 
     // The resolver update removes the (current) subchannel 3, keeps server 1, and
-    // resets addressIndex to server2, which has no subchannel.
+    // resets addressIndex to server 2. LB must stay in sticky TRANSIENT_FAILURE and immediately
+    // start connecting to server 2 rather than flipping to IDLE.
     loadBalancer.acceptResolvedAddresses(
         ResolvedAddresses.newBuilder()
             .setAddresses(newServers)
@@ -802,39 +794,121 @@ public class PickFirstLeafLoadBalancerTest {
             .build());
 
     verify(mockSubchannel3, times(1)).shutdown();
-
-    // LB thinks that there are no subchannels that are trying to connect.
-    assertEquals(IDLE, loadBalancer.getRawConnectivityState());
-    assertEquals(IDLE, loadBalancer.getConcludedConnectivityState());
-    // As mentioned, the LB resets the index to 0 by calling addressIndex.updateGroups.
-    // Given the new list, it is now pointing to server 2 which does not have a subchannel.
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
     assertEquals(0, loadBalancer.getIndexLocation());
+    verify(mockSubchannel2).requestConnection();
 
-    // Subchannel 1 is still in TRANSIENT_FAILURE state. Is backoff expires,
-    // and now it is retrying to connect. This state listener transitions the LB to CONNECTING.
+    // Subchannel 1 retrying CONNECTING stays in sticky TRANSIENT_FAILURE.
     stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
 
-    // As our health state is IDLE now the LB handles the CONNECTING subchannel state change
-    // by transitioning into CONNECTING itself.
-    assertEquals(CONNECTING, loadBalancer.getRawConnectivityState());
-    assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
-
-    // Before the fix:
-    // The index is now pointing to server 2 for which the LB did not create a subchannel yet.
-    // assertEquals(0, loadBalancer.getIndexLocation());
-
-    // The index is now pointing to server 1
-    assertEquals(1, loadBalancer.getIndexLocation());
-
-    // The resolver refreshes and provides the same addresses.
-    // As the LB is in CONNECTING, acceptResolvedAddresses tries
-    // to get the subchannel represented from the current index (server 2) and
-    // update its addresses. As the subchannel still does not exist an NPE is thrown.
+    // Subsequent resolver refresh with the same addresses succeeds cleanly without NPE.
     assertEquals(Status.OK, loadBalancer.acceptResolvedAddresses(
         ResolvedAddresses.newBuilder()
             .setAddresses(newServers)
             .setAttributes(petioleAttributes)
             .build()));
+    verify(mockHelper, never()).updateBalancingState(eq(IDLE), any(SubchannelPicker.class));
+  }
+
+  // Preserves #12796 regression coverage: when LB is genuinely IDLE with a retained subchannel
+  // at a non-zero index and that subchannel transitions to CONNECTING, addressIndex seeks to it
+  // so a subsequent acceptResolvedAddresses() does not NPE.
+  @Test
+  public void idleRetainedSubchannelConnecting_seeksIndexBeforeNextAddressUpdate() {
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0)))
+            .build());
+    verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener1 = stateListenerCaptor.getValue();
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(IDLE));
+    assertEquals(IDLE, loadBalancer.getRawConnectivityState());
+    assertEquals(IDLE, loadBalancer.getConcludedConnectivityState());
+
+    List<EquivalentAddressGroup> reordered =
+        Lists.newArrayList(servers.get(1), servers.get(0));
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder().setAddresses(reordered).build());
+    assertEquals(IDLE, loadBalancer.getRawConnectivityState());
+    assertEquals(0, loadBalancer.getIndexLocation());
+
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    assertEquals(CONNECTING, loadBalancer.getRawConnectivityState());
+    assertEquals(1, loadBalancer.getIndexLocation());
+
+    assertEquals(Status.OK, loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder().setAddresses(reordered).build()));
+  }
+
+  @Test
+  public void petioleHealthTransientFailure_disjointAddressUpdatePreservesStickyTfAndReconnects() {
+    when(mockSubchannel1.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(HAS_HEALTH_PRODUCER_LISTENER_KEY, true).build());
+    when(mockSubchannel2.getAttributes()).thenReturn(
+        Attributes.newBuilder().set(HAS_HEALTH_PRODUCER_LISTENER_KEY, true).build());
+
+    Attributes petioleAttributes =
+        Attributes.newBuilder().set(IS_PETIOLE_POLICY, true).build();
+
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0)))
+            .setAttributes(petioleAttributes)
+            .build());
+    verify(mockHelper).createSubchannel(createArgsCaptor.capture());
+    SubchannelStateListener healthListener1 =
+        createArgsCaptor.getValue().getOption(HEALTH_CONSUMER_LISTENER_ARG_KEY);
+    verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener1 = stateListenerCaptor.getValue();
+
+    // Subchannel 1 reaches raw READY and health READY, then health listener reports
+    // TRANSIENT_FAILURE.
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    healthListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+    healthListener1.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+    healthListener1.onSubchannelState(
+        ConnectivityStateInfo.forTransientFailure(
+            Status.UNAVAILABLE.withDescription("unhealthy")));
+    assertEquals(READY, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+
+    // Disjoint address update replaces server 1 with server 2 while in sticky TRANSIENT_FAILURE.
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(1)))
+            .setAttributes(petioleAttributes)
+            .build());
+
+    // Old subchannel is shut down, LB stays in sticky TRANSIENT_FAILURE (never IDLE/CONNECTING),
+    // and proactively creates & connects to server 2.
+    verify(mockSubchannel1).shutdown();
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper, times(2)).createSubchannel(createArgsCaptor.capture());
+    SubchannelStateListener healthListener2 =
+        createArgsCaptor.getValue().getOption(HEALTH_CONSUMER_LISTENER_ARG_KEY);
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+    verify(mockSubchannel2).requestConnection();
+
+    // Server 2 CONNECTING and raw READY (before health READY) must not exit sticky TF.
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+
+    // Only once server 2 health is READY does LB exit sticky TF to READY.
+    healthListener2.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+    assertEquals(READY, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper, times(2)).updateBalancingState(eq(READY), pickerCaptor.capture());
+    assertThat(pickerCaptor.getValue().pickSubchannel(mockArgs).getSubchannel())
+        .isSameInstanceAs(mockSubchannel2);
+    verify(mockHelper, never()).updateBalancingState(eq(IDLE), any(SubchannelPicker.class));
   }
 
   @Test
