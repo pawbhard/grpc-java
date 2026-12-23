@@ -131,17 +131,14 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     final ImmutableList<EquivalentAddressGroup> newImmutableAddressGroups =
         ImmutableList.copyOf(cleanServers);
 
-    if (rawConnectivityState == READY
-        || (rawConnectivityState == CONNECTING
-          && (!enableHappyEyeballs || addressIndex.isValid()))) {
+    if (addressIndex.isValid()
+        && (rawConnectivityState == READY || rawConnectivityState == CONNECTING)) {
       // If the previous ready (or connecting) subchannel exists in new address list,
-      // keep this connection and don't create new subchannels. Happy Eyeballs is excluded when
-      // connecting, because it allows multiple attempts simultaneously, thus is fine to start at
-      // the beginning.
+      // keep this connection and don't create new subchannels.
       SocketAddress previousAddress = addressIndex.getCurrentAddress();
+      SubchannelData subchannelData = subchannels.get(previousAddress);
       addressIndex.updateGroups(newImmutableAddressGroups);
-      if (addressIndex.seekTo(previousAddress)) {
-        SubchannelData subchannelData = subchannels.get(previousAddress);
+      if (subchannelData != null && addressIndex.seekTo(previousAddress)) {
         subchannelData.getSubchannel().updateAddresses(addressIndex.getCurrentEagAsList());
         shutdownRemovedAddresses(newImmutableAddressGroups);
         if (rawConnectivityState == CONNECTING) {
@@ -179,6 +176,19 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
       // start connection attempt at first address
       cancelScheduleTask();
       requestConnection();
+      if (rawConnectivityState != TRANSIENT_FAILURE && isPassComplete()) {
+        rawConnectivityState = TRANSIENT_FAILURE;
+        Status errorStatus = Status.UNAVAILABLE.withDescription(
+            "All subchannels in transient failure");
+        for (SubchannelData sc : subchannels.values()) {
+          if (sc.lastErrorStatus != null) {
+            errorStatus = sc.lastErrorStatus;
+            break;
+          }
+        }
+        updateBalancingState(
+            TRANSIENT_FAILURE, new FixedResultPicker(PickResult.withError(errorStatus)));
+      }
     }
 
     return Status.OK;
@@ -357,6 +367,7 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
         break;
 
       case TRANSIENT_FAILURE:
+        subchannelData.lastErrorStatus = stateInfo.getStatus();
         // If we are looking at current channel, request a connection if possible
         if (addressIndex.isValid()
             && subchannels.get(addressIndex.getCurrentAddress()) == subchannelData) {
@@ -828,6 +839,8 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     private ConnectivityState state;
     private boolean completedConnectivityAttempt = false;
     private ConnectivityStateInfo healthStateInfo = ConnectivityStateInfo.forNonError(IDLE);
+    @Nullable
+    private Status lastErrorStatus;
 
     public SubchannelData(Subchannel subchannel, ConnectivityState state) {
       this.subchannel = subchannel;

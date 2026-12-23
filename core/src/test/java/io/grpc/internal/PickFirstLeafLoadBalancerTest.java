@@ -706,6 +706,44 @@ public class PickFirstLeafLoadBalancerTest {
     verifyNoMoreInteractions(mockHelper);
   }
 
+  @Test
+  public void shrinkAddressListToFailedSubchannel_completesPassAndDoesNotThrowOnNextUpdate() {
+    // Start with [server1, server2]. server1 fails -> server2 starts CONNECTING.
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0), servers.get(1)))
+            .build());
+    verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener1 = stateListenerCaptor.getValue();
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
+
+    // Shrink address list to [server1], dropping CONNECTING server2 and retaining failed server1.
+    // The pass is now complete because all remaining addresses are in TRANSIENT_FAILURE.
+    assertEquals(Status.OK, loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0)))
+            .build()));
+    verify(mockSubchannel2).shutdown();
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getRawConnectivityState());
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper).updateBalancingState(eq(TRANSIENT_FAILURE), pickerCaptor.capture());
+    assertThat(pickerCaptor.getValue().pickSubchannel(mockArgs).getStatus())
+        .isEqualTo(CONNECTION_ERROR);
+
+    // Repeating the update with [server1] must succeed without IllegalStateException (index OOB).
+    assertEquals(Status.OK, loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0)))
+            .build()));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+  }
+
   // reproduces #12796
   @Test
   public void healthCheckWithTF_AllowsStateInconsistency() {
