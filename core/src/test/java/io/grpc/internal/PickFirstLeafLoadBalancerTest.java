@@ -706,6 +706,145 @@ public class PickFirstLeafLoadBalancerTest {
     verifyNoMoreInteractions(mockHelper);
   }
 
+  @Test
+  public void reorderedAddressListWithRetainedIdleSubchannel_wrapsAndConnects() {
+    // Start with [server2] and transition to READY.
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(1)))
+            .build());
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+    assertEquals(READY, loadBalancer.getConcludedConnectivityState());
+
+    // Update to [server1, server2]: keeps READY server2.
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0), servers.get(1)))
+            .build());
+    // server2 goes IDLE -> LB transitions to IDLE with addressIndex reset to 0 (server1).
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(IDLE));
+    assertEquals(IDLE, loadBalancer.getConcludedConnectivityState());
+
+    // Request connection starts server1 (CONNECTING). Both server1 and server2 now exist in
+    // subchannels ({server1: CONNECTING, server2: IDLE}), so subchannels.size() == 2.
+    loadBalancer.requestConnection();
+    verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener1 = stateListenerCaptor.getValue();
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
+
+    // Reorder to [server2, server1]: seeks to active CONNECTING server1 at index 1 (end of list).
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(1), servers.get(0)))
+            .build());
+    assertEquals(1, loadBalancer.getIndexLocation());
+
+    // server1 fails: LB must wrap around to retained IDLE server2 rather than deadlocking in
+    // CONNECTING because subchannels.size() == addressIndex.size().
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    verify(mockSubchannel2, times(2)).requestConnection();
+    assertEquals(0, loadBalancer.getIndexLocation());
+
+    // server2 connects and reaches READY cleanly.
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+    assertEquals(READY, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper, times(2)).updateBalancingState(eq(READY), pickerCaptor.capture());
+    assertThat(pickerCaptor.getValue().pickSubchannel(mockArgs).getSubchannel())
+        .isSameInstanceAs(mockSubchannel2);
+  }
+
+  @Test
+  public void reorderedAddressListWithRetainedIdleSubchannel_completesPassToTransientFailure() {
+    // Same retained-IDLE reorder sequence, verifying liveness to TRANSIENT_FAILURE when server2
+    // also fails.
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(1)))
+            .build());
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0), servers.get(1)))
+            .build());
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(IDLE));
+
+    loadBalancer.requestConnection();
+    verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener1 = stateListenerCaptor.getValue();
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(1), servers.get(0)))
+            .build());
+
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    verify(mockSubchannel2, times(2)).requestConnection();
+
+    Status error2 = Status.UNAVAILABLE.withDescription("server2 failed");
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forTransientFailure(error2));
+    assertEquals(TRANSIENT_FAILURE, loadBalancer.getConcludedConnectivityState());
+    verify(mockHelper).updateBalancingState(eq(TRANSIENT_FAILURE), pickerCaptor.capture());
+    assertThat(pickerCaptor.getValue().pickSubchannel(mockArgs).getStatus()).isEqualTo(error2);
+  }
+
+  @Test
+  public void requestConnectionOnFailedEndWithRetainedIdleSubchannel_wrapsToIdleSubchannel() {
+    assumeTrue(enableHappyEyeballs);
+
+    // [server3] -> READY -> update [server1, server2, server3] -> server3 IDLE.
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(2)))
+            .build());
+    verify(mockSubchannel3).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener3 = stateListenerCaptor.getValue();
+    stateListener3.onSubchannelState(ConnectivityStateInfo.forNonError(READY));
+
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(0), servers.get(1), servers.get(2)))
+            .build());
+    stateListener3.onSubchannelState(ConnectivityStateInfo.forNonError(IDLE));
+
+    // Request connection starts server1 (CONNECTING); HE delay starts server2 (CONNECTING).
+    loadBalancer.requestConnection();
+    verify(mockSubchannel1).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener1 = stateListenerCaptor.getValue();
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+
+    forwardTimeByConnectionDelay(1);
+    verify(mockSubchannel2).start(stateListenerCaptor.capture());
+    SubchannelStateListener stateListener2 = stateListenerCaptor.getValue();
+    stateListener2.onSubchannelState(ConnectivityStateInfo.forNonError(CONNECTING));
+
+    // Reorder to [server3, server2, server1]: seeks to server2 (index 1, CONNECTING) and schedules
+    // HE timer for server1 (index 2). All 3 subchannels exist (server3 is IDLE).
+    loadBalancer.acceptResolvedAddresses(
+        ResolvedAddresses.newBuilder()
+            .setAddresses(Lists.newArrayList(servers.get(2), servers.get(1), servers.get(0)))
+            .build());
+    assertEquals(1, loadBalancer.getIndexLocation());
+
+    // server1 fails while index is at server2 (index 1).
+    stateListener1.onSubchannelState(ConnectivityStateInfo.forTransientFailure(CONNECTION_ERROR));
+    assertEquals(CONNECTING, loadBalancer.getConcludedConnectivityState());
+
+    // HE timer fires: increments index from 1 (server2) to 2 (server1, already TRANSIENT_FAILURE),
+    // exercising requestConnection() case TRANSIENT_FAILURE wrap-around to IDLE server3 (index 0).
+    forwardTimeByConnectionDelay(1);
+    verify(mockSubchannel3, times(2)).requestConnection();
+    assertEquals(0, loadBalancer.getIndexLocation());
+  }
+
   // reproduces #12796
   @Test
   public void healthCheckWithTF_AllowsStateInconsistency() {

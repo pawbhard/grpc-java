@@ -363,9 +363,10 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
           if (addressIndex.increment()) {
             cancelScheduleTask();
             requestConnection(); // is recursive so might hit the end of the addresses
-          } else if (subchannels.size() < addressIndex.size()) {
-            // We must have done a seek to the middle of the list lets start over from the
-            // beginning
+          } else if (hasUnattemptedAddress()) {
+            // We must have done a seek to the middle of the list. Start over from the beginning
+            // to try any skipped addresses (uncreated or still IDLE).
+            cancelScheduleTask();
             addressIndex.reset();
             requestConnection();
           }
@@ -488,9 +489,9 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
       case TRANSIENT_FAILURE:
         if (addressIndex.increment()) {
           requestConnection();
-        } else if (subchannels.size() < addressIndex.size()) {
+        } else if (hasUnattemptedAddress()) {
           // We must have done a seek to the middle of the list. Start over from the beginning
-          // to try the addresses that were skipped.
+          // to try any skipped addresses (uncreated or still IDLE).
           addressIndex.reset();
           requestConnection();
         }
@@ -561,6 +562,18 @@ final class PickFirstLeafLoadBalancer extends LoadBalancer {
     }
     subchannel.start(stateInfo -> processSubchannelState(subchannelData, stateInfo));
     return subchannelData;
+  }
+
+  private boolean hasUnattemptedAddress() {
+    if (subchannels.size() < addressIndex.size()) {
+      return true;
+    }
+    for (SubchannelData sc : subchannels.values()) {
+      if (sc.getState() == IDLE) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private boolean isPassComplete() {
