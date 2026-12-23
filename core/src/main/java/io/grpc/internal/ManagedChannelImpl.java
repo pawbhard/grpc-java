@@ -1744,6 +1744,9 @@ final class ManagedChannelImpl extends ManagedChannel implements
             return configOrError.getError();
           } else {
             effectiveServiceConfig = lastServiceConfig;
+            if (realChannel.configSelector.get() == INITIAL_PENDING_SELECTOR) {
+              realChannel.updateConfigSelector(effectiveServiceConfig.getDefaultConfigSelector());
+            }
           }
         } else {
           effectiveServiceConfig = EMPTY_SERVICE_CONFIG;

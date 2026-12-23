@@ -2868,6 +2868,124 @@ public class ManagedChannelImplTest {
   }
 
   @Test
+  public void postIdleServiceConfigError_restoresConfigSelectorAndReprocessesPendingCalls()
+      throws Exception {
+    FakeNameResolverFactory nameResolverFactory =
+        new FakeNameResolverFactory.Builder(expectedUri)
+            .setServers(Collections.singletonList(new EquivalentAddressGroup(socketAddress)))
+            .setResolvedAtStart(false)
+            .build();
+    channelBuilder.nameResolverFactory(nameResolverFactory);
+    createChannel();
+
+    // Initial valid resolution sets serviceConfigUpdated = true and populates lastServiceConfig.
+    Map<String, Object> rawServiceConfig =
+        parseConfig("{\"methodConfig\":[{"
+            + "\"name\":[{\"service\":\"service\"}],"
+            + "\"waitForReady\":true}]}");
+    ManagedChannelServiceConfig validServiceConfig =
+        ManagedChannelServiceConfig.fromServiceConfig(rawServiceConfig, false, 5, 5, null);
+    FakeNameResolverFactory.FakeNameResolver resolver1 = nameResolverFactory.resolvers.get(0);
+    channel.syncContext.execute(() -> resolver1.listener.onResult2(
+        ResolutionResult.newBuilder()
+            .setAddressesOrError(StatusOr.fromValue(
+                Collections.singletonList(new EquivalentAddressGroup(socketAddress))))
+            .setServiceConfig(ConfigOrError.fromConfig(validServiceConfig))
+            .build()));
+    assertThat(channel.getConfigSelector().selectConfig(null).getConfig())
+        .isEqualTo(validServiceConfig);
+
+    // Enter idle mode: resets realChannel.configSelector to INITIAL_PENDING_SELECTOR.
+    channel.enterIdle();
+    assertEquals(IDLE, channel.getState(false));
+
+    // Start a call while idle: exits idle and queues a PendingCall awaiting name resolution.
+    ClientCall<String, Integer> pendingCall = channel.newCall(method, CallOptions.DEFAULT);
+    pendingCall.start(mockCallListener, new Metadata());
+    assertEquals(CONNECTING, channel.getState(false));
+    assertThat(nameResolverFactory.resolvers).hasSize(2);
+
+    // Post-idle resolution delivers valid addresses with a serviceConfigError.
+    FakeNameResolverFactory.FakeNameResolver resolver2 = nameResolverFactory.resolvers.get(1);
+    AtomicReference<Status> onResultStatus = new AtomicReference<>();
+    channel.syncContext.execute(() -> onResultStatus.set(resolver2.listener.onResult2(
+        ResolutionResult.newBuilder()
+            .setAddressesOrError(StatusOr.fromValue(
+                Collections.singletonList(new EquivalentAddressGroup(socketAddress))))
+            .setServiceConfig(
+                ConfigOrError.fromError(Status.UNAVAILABLE.withDescription("bad service config")))
+            .build())));
+    assertThat(onResultStatus.get().isOk()).isTrue();
+    // Config selector must be restored from lastServiceConfig (not stuck at
+    // INITIAL_PENDING_SELECTOR).
+    assertThat(channel.getConfigSelector().selectConfig(null).getConfig())
+        .isEqualTo(validServiceConfig);
+
+    // Establish a READY connection on the new helper and verify the pending call is dispatched.
+    ArgumentCaptor<Helper> helperCaptor = ArgumentCaptor.forClass(Helper.class);
+    verify(mockLoadBalancerProvider, times(2)).newLoadBalancer(helperCaptor.capture());
+    Helper helper2 = helperCaptor.getValue();
+    Subchannel subchannel =
+        createSubchannelSafely(helper2, addressGroup, Attributes.EMPTY, subchannelStateListener);
+    requestConnectionSafely(helper2, subchannel);
+    ClientStream mockStream = mock(ClientStream.class);
+    MockClientTransportInfo transportInfo = transports.poll();
+    ConnectionClientTransport mockTransport = transportInfo.transport;
+    ManagedClientTransport.Listener transportListener = transportInfo.listener;
+    when(mockTransport.newStream(
+            same(method), any(Metadata.class), any(CallOptions.class),
+            ArgumentMatchers.<ClientStreamTracer[]>any()))
+        .thenReturn(mockStream);
+    transportListener.transportReady();
+    when(mockPicker.pickSubchannel(any(PickSubchannelArgs.class)))
+        .thenReturn(PickResult.withSubchannel(subchannel));
+    updateBalancingStateSafely(helper2, READY, mockPicker);
+    assertEquals(READY, channel.getState(false));
+
+    executor.runDueTasks();
+    verify(mockTransport).newStream(
+        same(method), any(Metadata.class), any(CallOptions.class),
+        ArgumentMatchers.<ClientStreamTracer[]>any());
+    verify(mockStream).start(any(ClientStreamListener.class));
+  }
+
+  @Test
+  public void nonIdleServiceConfigError_preservesExistingConfigSelector() {
+    FakeNameResolverFactory nameResolverFactory =
+        new FakeNameResolverFactory.Builder(expectedUri)
+            .setServers(Collections.singletonList(new EquivalentAddressGroup(socketAddress)))
+            .setResolvedAtStart(false)
+            .build();
+    channelBuilder.nameResolverFactory(nameResolverFactory);
+    createChannel();
+
+    InternalConfigSelector customSelector = mock(InternalConfigSelector.class);
+    FakeNameResolverFactory.FakeNameResolver resolver = nameResolverFactory.resolvers.get(0);
+    channel.syncContext.execute(() -> resolver.listener.onResult2(
+        ResolutionResult.newBuilder()
+            .setAddressesOrError(StatusOr.fromValue(
+                Collections.singletonList(new EquivalentAddressGroup(socketAddress))))
+            .setAttributes(
+                Attributes.newBuilder().set(InternalConfigSelector.KEY, customSelector).build())
+            .setServiceConfig(ConfigOrError.fromConfig(
+                ManagedChannelServiceConfig.empty()))
+            .build()));
+    assertThat(channel.getConfigSelector()).isSameInstanceAs(customSelector);
+
+    // Subsequent serviceConfigError without going idle must keep the existing customSelector.
+    AtomicReference<Status> onResultStatus = new AtomicReference<>();
+    channel.syncContext.execute(() -> onResultStatus.set(resolver.listener.onResult2(
+        ResolutionResult.newBuilder()
+            .setAddressesOrError(StatusOr.fromValue(
+                Collections.singletonList(new EquivalentAddressGroup(socketAddress))))
+            .setServiceConfig(
+                ConfigOrError.fromError(Status.UNAVAILABLE.withDescription("bad service config")))
+            .build())));
+    assertThat(onResultStatus.get().isOk()).isTrue();
+    assertThat(channel.getConfigSelector()).isSameInstanceAs(customSelector);
+  }
+
+  @Test
   public void updateBalancingStateDoesUpdatePicker() {
     ClientStream mockStream = mock(ClientStream.class);
     createChannel();
