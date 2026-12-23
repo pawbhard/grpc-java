@@ -253,17 +253,47 @@ public class OutlierDetectionLoadBalancerTest {
   }
 
   /**
-   * {@code shutdown()} is simply delegated.
+   * {@code shutdown()} cancels the detection timer and delegates to the child LB.
    */
   @Test
   public void shutdown() {
+    OutlierDetectionLoadBalancerConfig config = new OutlierDetectionLoadBalancerConfig.Builder()
+        .setSuccessRateEjection(new SuccessRateEjection.Builder().build())
+        .setChildConfig(newChildConfig(mockChildLbProvider, null)).build();
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(
+        config,
+        new EquivalentAddressGroup(mockSocketAddress)));
+    assertThat(fakeClock.getPendingTasks()).hasSize(1);
+    loadBalancer.shutdown();
+    verify(mockChildLb).shutdown();
+    assertThat(fakeClock.getPendingTasks()).isEmpty();
+    assertThat(fakeClock.forwardTime(config.intervalNanos * 3, TimeUnit.NANOSECONDS)).isEqualTo(0);
+  }
+
+  @Test
+  public void shutdown_withoutTimer() {
+    loadBalancer.shutdown();
+    assertThat(fakeClock.getPendingTasks()).isEmpty();
+  }
+
+  @Test
+  public void shutdown_afterDisablingOutlierDetection() {
     loadBalancer.acceptResolvedAddresses(buildResolvedAddress(
         new OutlierDetectionLoadBalancerConfig.Builder()
             .setSuccessRateEjection(new SuccessRateEjection.Builder().build())
             .setChildConfig(newChildConfig(mockChildLbProvider, null)).build(),
         new EquivalentAddressGroup(mockSocketAddress)));
+    assertThat(fakeClock.getPendingTasks()).hasSize(1);
+
+    loadBalancer.acceptResolvedAddresses(buildResolvedAddress(
+        new OutlierDetectionLoadBalancerConfig.Builder()
+            .setChildConfig(newChildConfig(mockChildLbProvider, null)).build(),
+        new EquivalentAddressGroup(mockSocketAddress)));
+    assertThat(fakeClock.getPendingTasks()).isEmpty();
+
     loadBalancer.shutdown();
     verify(mockChildLb).shutdown();
+    assertThat(fakeClock.getPendingTasks()).isEmpty();
   }
 
   /**

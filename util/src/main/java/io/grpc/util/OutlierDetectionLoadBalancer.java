@@ -167,6 +167,7 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
       // Outlier detection is not configured, but we have a lingering timer. Let's cancel it and
       // uneject any addresses we may have ejected.
       detectionTimerHandle.cancel();
+      detectionTimerHandle = null;
       detectionTimerStartNanos = null;
       endpointTrackerMap.cancelTracking();
     }
@@ -182,6 +183,11 @@ public final class OutlierDetectionLoadBalancer extends LoadBalancer {
 
   @Override
   public void shutdown() {
+    if (detectionTimerHandle != null) {
+      detectionTimerHandle.cancel();
+      detectionTimerHandle = null;
+    }
+    detectionTimerStartNanos = null;
     switchLb.shutdown();
   }
 
